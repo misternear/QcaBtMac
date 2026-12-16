@@ -43,8 +43,8 @@ Having the same QCA9377 or QCA6174 silicon **does not guarantee out-of-the-box c
 
 - **Tested OS:** macOS 15.7.5 (Build `24G624`, `x86_64`)
 - **Build Dependencies:**
-  - Xcode Command Line Tools (`clang++`, `xcrun`)
-  - [MacKernelSDK](https://github.com/acidanthera/MacKernelSDK) (configure the SDK and symbol-checker paths in `Makefile` to match your local setup)
+  - Xcode Command Line Tools (`clang++`, `xcrun`, `make`)
+  - A checkout of [thekunalthakur/Ath10kMac](https://github.com/thekunalthakur/Ath10kMac), which bundles both `MacKernelSDK` (headers and `libkmod*.a` libraries) and `scripts/check-kext-symbols.py` (the symbol verifier run by the `Makefile`)
 - **Runtime Dependencies:**
   - [Lilu.kext](https://github.com/acidanthera/Lilu)
   - [BlueToolFixup.kext](https://github.com/acidanthera/BrcmPatchRAM)
@@ -53,13 +53,18 @@ Having the same QCA9377 or QCA6174 silicon **does not guarantee out-of-the-box c
 
 ## Building from Source
 
-1. *(Optional)* If adding another ROM profile, place `rampatch_usb_<8-hex-rom>.bin` and `nvm_usb_<8-hex-rom>.bin` inside `firmware/` and regenerate `src/QcaBtPayload.hpp`:
+1. Clone the [thekunalthakur/Ath10kMac](https://github.com/thekunalthakur/Ath10kMac) repository next to this one. It supplies the `MacKernelSDK` headers/libraries and the `scripts/check-kext-symbols.py` verifier that the `Makefile` expects:
+   ```sh
+   git clone https://github.com/thekunalthakur/Ath10kMac.git ../Ath10kMac
+   ```
+   The `Makefile` defaults to `ATH10K := $(HOME)/Desktop/git/Ath10kMac`. Either put the checkout at that path, edit the line, or override it on the command line as shown below.
+2. *(Optional)* If adding another ROM profile, place `rampatch_usb_<8-hex-rom>.bin` and `nvm_usb_<8-hex-rom>.bin` inside `firmware/` and regenerate `src/QcaBtPayload.hpp` (`make kext` also runs this step automatically):
    ```sh
    make prepare-firmware
    ```
-2. Compile and verify the kext bundle:
+3. Compile and verify the kext bundle:
    ```sh
-   make kext
+   make kext ATH10K="$PWD/../Ath10kMac"
    ```
    The compiled kext is written to `build/out/QcaBtMac.kext`.
 
