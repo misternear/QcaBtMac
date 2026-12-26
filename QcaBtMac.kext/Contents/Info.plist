@@ -41,34 +41,16 @@
 			<string>local.driver.QcaBtMac</string>
 			<key>IOClass</key>
 			<string>QcaBtUSBDevice</string>
+			<key>IOMatchCategory</key>
+			<string>QcaBtUSBDevice</string>
 			<key>IOProviderClass</key>
 			<string>IOUSBHostDevice</string>
 			<key>IOProbeScore</key>
-			<integer>100000</integer>
+			<integer>5000</integer>
 			<key>idVendor</key>
 			<integer>1226</integer>
 			<key>idProduct</key>
 			<integer>12309</integer>
-		</dict>
-		<key>QCA9377_LiteOn_04ca_3015_Entitlement</key>
-		<dict>
-			<key>CFBundleIdentifier</key>
-			<string>com.apple.driver.AppleUSBHostMergeProperties</string>
-			<key>IOClass</key>
-			<string>AppleUSBHostMergeProperties</string>
-			<key>IOProviderClass</key>
-			<string>IOUSBHostDevice</string>
-			<key>idVendor</key>
-			<integer>1226</integer>
-			<key>idProduct</key>
-			<integer>12309</integer>
-			<key>IOProviderMergeProperties</key>
-			<dict>
-				<key>Built-In</key>
-				<true/>
-				<key>UsbUserClientEntitlementRequired</key>
-				<string>com.apple.bluetooth.control</string>
-			</dict>
 		</dict>
 	</dict>
 </dict>
