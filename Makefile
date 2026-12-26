@@ -1,5 +1,5 @@
 PROJ_ROOT := $(shell pwd)
-ATH10K    ?= $(if $(wildcard $(PROJ_ROOT)/../Ath10kMac),$(PROJ_ROOT)/../Ath10kMac,$(HOME)/Desktop/git/Ath10kMac)
+ATH10K    := $(HOME)/Desktop/git/Ath10kMac
 BUILD_DIR := $(PROJ_ROOT)/build
 OUT_KEXT  := $(BUILD_DIR)/out/QcaBtMac.kext
 OUT_BIN   := $(OUT_KEXT)/Contents/MacOS/QcaBtMac
