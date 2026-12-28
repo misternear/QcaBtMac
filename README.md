@@ -5,7 +5,9 @@ macOS IOKit USB firmware loader kext for Qualcomm Atheros **QCA9377 / QCA6174 (R
 > [!WARNING]
 > **AI-Generated ("Vibecoded") Kernel Extension:** This driver was completely vibecoded with an AI assistant rather than written by an experienced macOS kernel developer. Because it runs in kernel space, bugs may cause kernel panics, USB bus hangs, or system instability—use at your own risk and keep a working backup EFI/bootable recovery USB handy.
 
-**Confirmed Working Environment:** macOS **15.7.5** (Build `24G624`, `x86_64`) on an Acer Aspire E5-575 with a Lite-On QCA9377 (`04ca:3015`, ROM `0x00000302`) combo card. Other macOS versions have not been tested.
+**Hardware test.** On an Acer Aspire E5-575 running macOS 15.8.3 (`24H241`), the Lite-On QCA9377 (`04ca:3015`) survived a warm restart. QcaBtMac detected both firmware components already active and macOS reported Bluetooth on with firmware `v602 c0`.
+
+A later boot verified a fresh firmware upload on the same machine (`pre=0x20`, `post=0xe0`). With BlueToolFixup disabled, the experimental USB compatibility setting and BlueTool configuration below brought Bluetooth online after restarting `bluetoothd`. Bluetooth also started on a subsequent boot. Wake recovery was intermittent. Extended audio testing remains open.
 
 ---
 
@@ -13,13 +15,13 @@ macOS IOKit USB firmware loader kext for Qualcomm Atheros **QCA9377 / QCA6174 (R
 
 Qualcomm Rome USB Bluetooth controllers boot in a minimal ROM bootloader state (`Firmware Version: v0 c0`) and cannot function as standard HCI Bluetooth adapters until their RAM patch (`rampatch`) and board Non-Volatile Memory configuration (`nvm`) are uploaded over USB.
 
-`QcaBtMac.kext` handles this one-shot initialization during boot:
+`QcaBtMac.kext` handles firmware initialization during boot and wake:
 
-1. **Device Matching (`IOUSBHostDevice`):** Matches the USB Bluetooth controller via `IOKitPersonalities` (`IOProbeScore = 100000`) and merges `Built-In = true` and `UsbUserClientEntitlementRequired = com.apple.bluetooth.control` onto the provider via `AppleUSBHostMergeProperties`.
-2. **Target & Status Query:** Sends vendor control IN requests `0x09` (`kQcaGetTargetVersion`) to read `romVersion` / `buildVersion` and `0x05` (`kQcaCheckStatus`) to check whether the patch (`0x80`) and system configuration (`0x40`) flags are already active.
-3. **Firmware & NVM Upload:** Selects the embedded profile matching `romVersion` and streams `rampatch_usb_<rom>.bin` followed by `nvm_usb_<rom>.bin` by sending the first 4 bytes via vendor control OUT (`bRequest = 0x01`) and the remaining payload in up to 4096-byte chunks over Bulk OUT endpoint `0x02` (interface `0`).
-4. **RAM Firmware Activation:** Sends a standard Bluetooth `HCI_Reset` (`0x0C03`) over EP0 Class Control OUT (`bRequest = 0x00`) to switch the controller from ROM bootloader mode into active RAM firmware.
-5. **Handoff to macOS Bluetooth Stack:** Records status properties on the provider, calls `dev->close(this)` to release exclusive ownership, registers child `IOUSBHostInterface` nodes (`registerService()`), and exits `start()` (`return false`) so `BlueToolFixup.kext` and `bluetoothd` can attach cleanly.
+1. The `QCA9377_LiteOn_04ca_3015_Bootloader` personality matches an `IOUSBHostDevice` by vendor and product ID. It uses `IOMatchCategory = QcaBtUSBDevice` and a base `IOProbeScore` of 5000.
+2. The loader queries the ROM and build with vendor request `0x09` and reads the patch and configuration flags with `0x05`. It skips firmware components already present.
+3. For [Rome 3.2](https://code.googlesource.com/linux/torvalds/linux/+/21e4675d9305f6ccd20b95d943882d607c8ae288/drivers/bluetooth/btusb.c), the loader sends a 28-byte rampatch header and a 4-byte NVM header via vendor request `0x01`. The remaining bytes travel in chunks of up to 4096 bytes over the bulk OUT endpoint on interface 0. A stalled chunk gets one retry only if no bytes transferred and the stall cleared.
+4. The loader verifies the patch before sending NVM. It sets `FirmwareLoaded` only after confirming both status flags. It closes the device before registering any unpublished interfaces. Rome transitions to HCI mode automatically. The loader leaves HCI commands to macOS.
+5. When USB enumerates the controller again on wake, the new driver instance verifies firmware during attachment. An instance that stayed attached through sleep schedules a background check if the USB device is available. It reloads firmware only when the status flags require it.
 
 ---
 
@@ -30,10 +32,10 @@ Having the same QCA9377 or QCA6174 silicon **does not guarantee out-of-the-box c
 1. **OEM USB Vendor & Product ID (`QcaBtMac.kext/Contents/Info.plist`):**
    - USB Bluetooth controllers expose **different USB `idVendor:idProduct` pairs depending on the module OEM** (Lite-On, Foxconn/Hon Hai, AzureWave, Dell, Lenovo, etc.).
    - `Info.plist` currently matches **only** Lite-On `04ca:3015` (decimal `idVendor = 1226`, `idProduct = 12309`).
-   - **What to change:** Check your controller's USB ID in macOS (`ioreg -p IOUSB -l`) or Linux (`lsusb`), convert the hex VID/PID to **decimal**, and update both `QCA9377_LiteOn_04ca_3015_Bootloader` and `QCA9377_LiteOn_04ca_3015_Entitlement` inside `QcaBtMac.kext/Contents/Info.plist`.
+   - **What to change:** Check your controller's USB ID in macOS (`ioreg -p IOUSB -l`) or Linux (`lsusb`), convert the hex VID/PID to **decimal**, and update `QCA9377_LiteOn_04ca_3015_Bootloader` inside `QcaBtMac.kext/Contents/Info.plist`.
 2. **Chip ROM Revision (`firmware/rampatch_usb_<rom>.bin`):**
    - At runtime, `QcaBtMac` selects firmware strictly by matching `ver.romVersion` against compiled profiles (`QcaBtPayload::selectProfile`).
-   - Only **`0x00000302`** (`rampatch_usb_00000302.bin` + `nvm_usb_00000302.bin`) is bundled in `firmware/`. If your module reports a different ROM version, initialization stops with `no_profile_rom=0x...` unless you supply the matching `rampatch` and `nvm` binaries and rebuild.
+   - Only **`0x00000302`** (`rampatch_usb_00000302.bin` + `nvm_usb_00000302.bin`) is bundled in `firmware/`. If an upload is needed for an unknown ROM, initialization stops with `no_profile_rom=0x...`. Before adding another profile, verify its header sizes and transfer protocol against the constants in `src/QcaBtUSBDevice.hpp`.
 3. **Board-Specific NVM Parameters (`firmware/nvm_usb_<rom>.bin`):**
    - The `.nvm` binary stores board-level RF calibration, reference clock (XTAL), Wi-Fi/Bluetooth coexistence signaling, and default `BD_ADDR` settings tailored to the physical module layout. OEM boards with different RF front-ends or coexistence wiring may require their vendor-specific `.nvm` payload.
 
@@ -41,11 +43,11 @@ Having the same QCA9377 or QCA6174 silicon **does not guarantee out-of-the-box c
 
 ## Requirements
 
-- **Tested OS:** macOS 15.7.5 (Build `24G624`, `x86_64`)
+- **Tested on Intel macOS** 15.8.3 (`24H241`) for the warm restart above and 15.7.5 (`24G624`) for the earlier driver.
 - **Build Dependencies:**
   - Xcode Command Line Tools (`clang++`, `xcrun`, `make`)
   - A checkout of [thekunalthakur/Ath10kMac](https://github.com/thekunalthakur/Ath10kMac), which bundles both `MacKernelSDK` (headers and `libkmod*.a` libraries) and `scripts/check-kext-symbols.py` (the symbol verifier run by the `Makefile`)
-- **Runtime Dependencies:**
+- **Runtime dependencies for the standard installation**
   - [Lilu.kext](https://github.com/acidanthera/Lilu)
   - [BlueToolFixup.kext](https://github.com/acidanthera/BrcmPatchRAM)
 
@@ -57,7 +59,7 @@ Having the same QCA9377 or QCA6174 silicon **does not guarantee out-of-the-box c
    ```sh
    git clone https://github.com/thekunalthakur/Ath10kMac.git ../Ath10kMac
    ```
-   The `Makefile` defaults to `ATH10K := $(HOME)/Desktop/git/Ath10kMac`. Either put the checkout at that path, edit the line, or override it on the command line as shown below.
+   The Makefile looks for `../Ath10kMac` first and falls back to `~/Desktop/git/Ath10kMac`. You can override the location with `ATH10K` as shown below.
 2. *(Optional)* If adding another ROM profile, place `rampatch_usb_<8-hex-rom>.bin` and `nvm_usb_<8-hex-rom>.bin` inside `firmware/` and regenerate `src/QcaBtPayload.hpp` (`make kext` also runs this step automatically):
    ```sh
    make prepare-firmware
@@ -70,12 +72,12 @@ Having the same QCA9377 or QCA6174 silicon **does not guarantee out-of-the-box c
 
 ---
 
-## Installation (OpenCore)
+## Standard installation with BlueToolFixup (OpenCore)
 
 1. **Copy Kexts:**
    Place `Lilu.kext`, `BlueToolFixup.kext`, and `QcaBtMac.kext` into `EFI/OC/Kexts/`.
 2. **Register in `EFI/OC/config.plist` (`Kernel -> Add`):**
-   Ensure `Lilu.kext` loads first, followed by `BlueToolFixup.kext` and `QcaBtMac.kext`.
+   Ensure `Lilu.kext` loads first, followed by `BlueToolFixup.kext` and `QcaBtMac.kext`. Disable any other Bluetooth firmware loader matching this controller, including `QCABluetoothFirmware.kext`.
 3. **USB Port Mapping:**
    Ensure the internal USB port hosting the Bluetooth controller (e.g., `PortNum = 5` on Acer Aspire E5-575) is mapped as **Internal (`255` / `0xFF`)** in your USBMap/UTBMap kext.
 4. **Boot Arguments & NVRAM (`NVRAM -> Add -> 7C436110-AB2A-4BBB-A880-FE41995C9F82`):**
@@ -83,22 +85,40 @@ Having the same QCA9377 or QCA6174 silicon **does not guarantee out-of-the-box c
    - **`boot-args`:** `-btlfxboardid -btlfxallowanyaddr`
    - **`bluetoothExternalDongleFailed` (Data):** `00`
    - **`bluetoothInternalControllerInfo` (Data):** `0000000000000000000000000000` (14 zero bytes)
-5. **Cold Boot:**
-   Shut down the machine completely (do **not** use a warm restart) and power it back on.
+5. **Restart** to load the new kext. If the controller is missing from the USB device tree, try a full shutdown and power it back on.
 
 ---
+
+## Experimental E5-575 setup without BlueToolFixup
+
+On the tested Acer, macOS rejected Lite-On's vendor ID. The optional setting below keeps the physical USB descriptor intact and publishes vendor ID `0x0a12` in IORegistry after firmware verification. It requires a matching USB location, Bluetooth class, Lite-On `04ca:3015` and ROM `0x302`. The default build leaves the vendor ID unchanged.
+
+1. Back up the working EFI. Check `ioreg -r -n HS05 -l -w0` for the controller and its `locationID`. The tested port uses `339738624` (`0x14400000`).
+2. Build a separate bundle and enable the option for that location. Repeat the plist step after each rebuild.
+   ```sh
+   make -B kext BUILD_DIR="$PWD/build/native-test"
+   plutil -insert IOKitPersonalities.QCA9377_LiteOn_04ca_3015_Bootloader.QcaBtMacCompatibilityLocation -integer 339738624 build/native-test/out/QcaBtMac.kext/Contents/Info.plist
+   ```
+3. Install that bundle, disable BlueToolFixup in OpenCore and keep the USB port mapped as internal. The tested setup already had `bluetoothHostControllerSwitchBehavior` set to `always`.
+4. On this machine, BlueTool attempted another firmware update and failed with result 3. To leave firmware loading to QcaBtMac, create the empty marker below. **This affects all Bluetooth adapters on this macOS installation.** Record whether the marker already existed before making any changes.
+   ```sh
+   sudo mkdir -p /private/etc/bluetool
+   sudo touch /private/etc/bluetool/SkipBluetoothAutomaticFirmwareUpdate
+   ```
+5. Restart and check for `QcaBtMacCompatibility = host_and_legacy`, `QcaBtMacOriginalVendor = 1226` and Bluetooth on. To roll back, restore the previous EFI and remove the marker only if you created it for this test.
 
 ## Verification & Diagnostics
 
 - **Check IOReg Initialization Stage:**
   ```sh
-  ioreg -l | grep -E "QcaBtMac"
+  ioreg -r -c IOUSBHostDevice -l -w0 | grep -E "QcaBtMac|FirmwareLoaded"
   ```
-  A successful initialization sets `QcaBtMacStage` to:
+  The warm restart on the E5-575 produced this `QcaBtMacStage` value.
   ```text
-  ok_rom=0x302_pre=0x20_post=0xe0_hci=0x0_bld=0x111
+  ok_rom=0x302_pre=0xe0_post=0xe0_bld=0x3e8
   ```
-  (`post=0xe0` confirms both the `0x80` RAM patch and `0x40` sysconfig bits are active.)
+  Both `pre=0xe0` and `post=0xe0` include the RAM patch bit (`0x80`) and configuration bit (`0x40`), so the driver skipped the upload. The build number may vary. A `verify_rampatch_err` or `verify_firmware_err` stage means the driver could not confirm the required status flags.
+- **Check wake recovery** with the same command after sleep. `QcaBtMacWake` starts at `armed` if the notification handler registered. After wake, `verified_on_attach` means this instance verified the controller at startup and received a wake without a preceding sleep. `in_use` means a retained controller had an open USB session, so this check was skipped. For retained controllers that were available, `intact` means the firmware survived and `recovered` means a reload succeeded. `QcaBtMacWakeRecoveries` counts successful reloads for this USB device instance. `open_failed` means the device could not be opened. For `failed`, check `QcaBtMacStage` for the error.
 - **Check macOS Bluetooth Stack:**
   ```sh
   system_profiler SPBluetoothDataType
@@ -107,54 +127,14 @@ Having the same QCA9377 or QCA6174 silicon **does not guarantee out-of-the-box c
 
 ---
 
-## Known Bugs, Limitations & Quirks
+## Troubleshooting
 
-### 1. Warm Reboot Drops the USB Controller (Cold Boot Required)
-- **Symptom:** After a warm restart from macOS (or rebooting from another OS), Bluetooth disappears (`Address: NULL`, `State: Off`, `Firmware Version: v0 c0`), and the controller is absent from `ioreg -p IOUSB`.
-- **Cause:** On laptops such as the Acer Aspire E5-575, the QCA9377 USB Bluetooth endpoint does not cleanly reset across warm reboots and remains hung on the XHCI bus until power is cut.
-- **Workaround:** Always perform a full **Shut Down** rather than **Restart**. Because the Embedded Controller (EC) and USB rails can occasionally retain standby power even after shutdown, cold-boot enumeration can still be intermittent; if Bluetooth fails to appear after powering on, shut down, unplug AC power, hold the power button for 10–15 seconds to discharge residual rail power, and power back on.
+**Bluetooth shows On after wake but connections fail.** On the E5-575, the controller sometimes lost its USB connection during sleep. After firmware reloaded, `bluetoothd` sometimes left interface 0 closed and logged HCI status `1205`. Check for a `bluetoothd` client under `IOUSBHostInterface@0` in `ioreg -r -n HS05 -lw0` and test a real connection. The `verified_on_attach` status only confirms firmware verification.
 
-### 2. `bluetoothd` `SIGBUS` / Disconnect Flicker After Boot (APFS Hash Mismatch)
-- **Symptom:** Bluetooth scanning works right after booting, but connecting to devices (such as Classic audio / TWS earbuds) or waiting too long after boot causes Bluetooth to toggle off briefly and immediately turn back on without connecting.
-- **Cause:** `bluetoothd` crashes with `EXC_BAD_ACCESS` / `SIGBUS` (`KERN_MEMORY_ERROR`) and respawns mid-connection. On affected APFS/NVMe setups, `decmpfs_pagein_compressed` (`apfs_pagein_with_verification`) fails with `apfs_announce_hash_mismatch` (`error 94` / `EBADMSG`) when paging in cold blocks of `/usr/sbin/bluetoothd` from the sealed system volume.
-- **Workaround:** Pre-read `/usr/sbin/bluetoothd` into the kernel page cache via sequential `read()` (`VNOP_READ`), which bypasses the failing `apfs_pagein` path:
-  ```sh
-  cat /usr/sbin/bluetoothd > /dev/null
-  ```
-  To automate this at boot and periodically so the pages stay warm in cache, install `/Library/LaunchDaemons/local.bluetoothd.keepwarm.plist`:
-  ```xml
-  <?xml version="1.0" encoding="UTF-8"?>
-  <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-  <plist version="1.0">
-  <dict>
-  	<key>Label</key>
-  	<string>local.bluetoothd.keepwarm</string>
-  	<key>ProgramArguments</key>
-  	<array>
-  		<string>/bin/sh</string>
-  		<string>-c</string>
-  		<string>cat /usr/sbin/bluetoothd &gt; /dev/null</string>
-  	</array>
-  	<key>RunAtLoad</key>
-  	<true/>
-  	<key>StartInterval</key>
-  	<integer>300</integer>
-  </dict>
-  </plist>
-  ```
-  Set permissions and load it with:
-  ```sh
-  sudo chown root:wheel /Library/LaunchDaemons/local.bluetoothd.keepwarm.plist
-  sudo chmod 644 /Library/LaunchDaemons/local.bluetoothd.keepwarm.plist
-  sudo launchctl bootstrap system /Library/LaunchDaemons/local.bluetoothd.keepwarm.plist
-  ```
-  To unload/disable it later:
-  ```sh
-  sudo launchctl bootout system/local.bluetoothd.keepwarm
-  ```
+**Controller missing from USB.** On the E5-575, run `ioreg -r -n HS05 -l -w0` and look for a child with `idVendor = 1226` and `idProduct = 12309`. The loader can only attach once macOS detects the device. If the controller disappears after sleep, check the internal USB port mapping and power settings.
 
-### 3. Sleep / Wake Instability
-- Depending on your laptop's ACPI `_PRW` / USB power-gating behavior during S3 sleep, the QCA9377 module may lose power without triggering a clean USB re-enumeration on wake, requiring a cold boot to restore Bluetooth.
+**Bluetooth turns off during a connection.** Earlier `bluetoothd` crash reports on the test machine showed `SIGBUS` with an APFS compressed data hash mismatch. The affected file regions also contained [BlueToolFixup](https://github.com/acidanthera/BrcmPatchRAM/blob/master/BrcmPatchRAM/BlueToolFixup.cpp) runtime changes. This [reported interaction](https://github.com/retropineaple/ForbiddenItlwm/blob/main/docs/TROUBLESHOOTING.md#bluetooth-turns-off-after-some-hours-and-bluetoothd-crash-reports-say-kern_memory_error) remains unresolved. If Bluetooth turns off despite a successful firmware check, inspect `/Library/Logs/DiagnosticReports/bluetoothd*.ips` for these errors.
 
-### 4. No Continuity / AirDrop
-- Because macOS identifies the controller as `Chipset: THIRD_PARTY_DONGLE` (`Vendor ID: 0x004C`) without Apple proprietary AWDL/Wi-Fi coexistence hooks, **AirDrop, Handoff, Universal Clipboard, and Apple Watch Unlock** are not supported.
+## Feature support
+
+QcaBtMac loads Bluetooth firmware. It does not provide AirDrop, Handoff, Universal Clipboard or Apple Watch Unlock.
