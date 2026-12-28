@@ -2,11 +2,76 @@
 #include "QcaBtPayload.hpp"
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOMessage.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSNumber.h>
 #include <string.h>
 
 #define super IOService
 OSDefineMetaClassAndStructors(QcaBtUSBDevice, IOService)
+
+namespace {
+constexpr UInt16 kLiteOnVendor = 0x04ca;
+constexpr UInt16 kCSRVendor = 0x0a12;
+
+UInt64 numberProperty(IORegistryEntry *entry, const char *key) {
+    OSObject *value = entry->copyProperty(key);
+    auto *number = OSDynamicCast(OSNumber, value);
+    UInt64 result = number ? number->unsigned64BitValue() : 0;
+    OSSafeReleaseNULL(value);
+    return result;
+}
+
+bool publishCompatibilityID(IOService *service) {
+    if (service->isInactive() || numberProperty(service, "idProduct") != 0x3015) {
+        return false;
+    }
+    const auto vendor = numberProperty(service, "idVendor");
+    if (vendor == kCSRVendor) {
+        return numberProperty(service, "QcaBtMacOriginalVendor") == kLiteOnVendor;
+    }
+    return vendor == kLiteOnVendor &&
+           service->setProperty("QcaBtMacOriginalVendor", kLiteOnVendor, 16) &&
+           service->setProperty("idVendor", kCSRVendor, 16);
+}
+
+// Opt-in for one port only. Keep USB matching and firmware selection on the
+// physical descriptor. Publish the compatibility ID only after verification.
+void configureUSBIdentity(IOUSBHostDevice *dev, UInt64 location) {
+    if (!location || numberProperty(dev, "locationID") != location ||
+        numberProperty(dev, "QcaBtMacRomVersion") != 0x302) {
+        return;
+    }
+    const auto *desc = dev->getDeviceDescriptor();
+    if (!desc || desc->idVendor != kLiteOnVendor || desc->idProduct != 0x3015 ||
+        desc->bDeviceClass != 0xe0 || desc->bDeviceSubClass != 1 || desc->bDeviceProtocol != 1) {
+        return;
+    }
+    if (!publishCompatibilityID(dev)) {
+        dev->setProperty("QcaBtMacCompatibility", "host_failed");
+        return;
+    }
+
+    // Older USB clients enumerate the separate AppleUSBDevice service.
+    // Require the reverse link as well so a stale ID cannot affect another port.
+    bool legacyUpdated = false;
+    const auto legacyID = numberProperty(dev, "IOServiceLegacyMatchingRegistryID");
+    if (legacyID) {
+        if (auto *match = IOService::registryEntryIDMatching(legacyID)) {
+            if (auto *legacy = IOService::copyMatchingService(match)) {
+                if (numberProperty(legacy, "AppleUSBAlternateServiceRegistryID") == dev->getRegistryEntryID() &&
+                    numberProperty(legacy, "locationID") == location) {
+                    legacyUpdated = publishCompatibilityID(legacy);
+                }
+                legacy->release();
+            }
+            match->release();
+        }
+    }
+    dev->setProperty("QcaBtMacCompatibility", legacyUpdated ? "host_and_legacy" : "host_only");
+}
+} // namespace
 
 IOService *QcaBtUSBDevice::probe(IOService *provider, SInt32 *score) {
     if (!super::probe(provider, score)) {
@@ -205,21 +270,28 @@ IOReturn QcaBtUSBDevice::waitForStatus(IOUSBHostDevice *dev, UInt8 required, UIn
     return kIOReturnTimeout;
 }
 
-bool QcaBtUSBDevice::initializeController(IOUSBHostDevice *dev) {
+bool QcaBtUSBDevice::initializeController(IOUSBHostDevice *dev, bool wake) {
     if (!openDeviceWithRetry(dev, 5, 20)) {
-        dev->setProperty("QcaBtMacStage", "open_failed");
+        // USB interfaces may share a session. Check for another owner only
+        // after a normal open fails, and never take the device by force.
+        const bool busy = wake && !dev->isInactive() && dev->isOpen();
+        dev->setProperty(wake ? "QcaBtMacWake" : "QcaBtMacStage", busy ? "in_use" : "open_failed");
         return false;
     }
-    const bool ready = ensureFirmwareLoaded(dev);
+    const bool ready = ensureFirmwareLoaded(dev, wake);
     dev->close(this);
     if (!ready || isInactive() || dev->isInactive()) {
+        if (wake) {
+            dev->setProperty("QcaBtMacWake", "failed");
+        }
         return false;
     }
+    configureUSBIdentity(dev, numberProperty(this, "QcaBtMacCompatibilityLocation"));
     registerUnregisteredInterfaces(dev);
     return true;
 }
 
-bool QcaBtUSBDevice::ensureFirmwareLoaded(IOUSBHostDevice *dev) {
+bool QcaBtUSBDevice::ensureFirmwareLoaded(IOUSBHostDevice *dev, bool wake) {
     char diag[160];
     if (!dev->getConfigurationDescriptor()) {
         const auto *cfg = dev->getConfigurationDescriptor(0);
@@ -364,7 +436,43 @@ bool QcaBtUSBDevice::ensureFirmwareLoaded(IOUSBHostDevice *dev) {
     dev->setProperty("FirmwareLoaded", true);
     dev->setName("Bluetooth USB Host Controller");
     dev->setProperty("QcaBtMacStage", diag);
+    if (wake) {
+        dev->setProperty("QcaBtMacWake", needsUpload ? "recovered" : "intact");
+        if (needsUpload) {
+            dev->setProperty("QcaBtMacWakeRecoveries", ++_wakeRecoveries, 32);
+        }
+    }
     return true;
+}
+
+IOReturn QcaBtUSBDevice::powerMessage(void *target, void *, UInt32 message, IOService *, void *, vm_size_t) {
+    auto *self = static_cast<QcaBtUSBDevice *>(target);
+    if (self->isInactive()) {
+        return kIOReturnSuccess;
+    }
+    if (message == kIOMessageSystemWillSleep) {
+        self->_wakeState.willSleep();
+    } else if (message == kIOMessageSystemWillNotSleep) {
+        self->_wakeState.cancelled();
+    } else if (message == kIOMessageSystemHasPoweredOn) {
+        const auto action = self->_wakeState.poweredOn();
+        if (action == QcaBtWake::Action::Check) {
+            // Never block the root domain on synchronous USB transfers.
+            thread_call_enter(self->_wakeCall);
+        } else if (action == QcaBtWake::Action::VerifiedOnAttach) {
+            self->_device->setProperty("QcaBtMacWake", "verified_on_attach");
+        }
+    }
+    return kIOReturnSuccess;
+}
+
+void QcaBtUSBDevice::checkWake(thread_call_param_t target, thread_call_param_t) {
+    auto *self = static_cast<QcaBtUSBDevice *>(target);
+    auto *dev = self->_device;
+    if (!self->isInactive() && !dev->isInactive()) {
+        dev->setProperty("QcaBtMacWake", "checking");
+        self->initializeController(dev, true);
+    }
 }
 
 bool QcaBtUSBDevice::start(IOService *provider) {
@@ -377,5 +485,31 @@ bool QcaBtUSBDevice::start(IOService *provider) {
         return false;
     }
 
-    return initializeController(dev);
+    if (!initializeController(dev, false)) {
+        return false;
+    }
+    _device = dev;
+    dev->retain();
+    dev->setProperty("QcaBtMacWakeRecoveries", 0ULL, 32);
+    _wakeCall = thread_call_allocate_with_options(checkWake, this, THREAD_CALL_PRIORITY_KERNEL,
+                                                  THREAD_CALL_OPTIONS_ONCE);
+    if (_wakeCall) {
+        _wakeNotifier = registerSleepWakeInterest(powerMessage, this);
+    }
+    dev->setProperty("QcaBtMacWake", _wakeNotifier ? "armed" : "unavailable");
+    return true;
+}
+
+void QcaBtUSBDevice::stop(IOService *provider) {
+    if (_wakeNotifier) {
+        _wakeNotifier->remove();
+        _wakeNotifier = nullptr;
+    }
+    if (_wakeCall) {
+        thread_call_cancel_wait(_wakeCall);
+        thread_call_free(_wakeCall);
+        _wakeCall = nullptr;
+    }
+    OSSafeReleaseNULL(_device);
+    super::stop(provider);
 }

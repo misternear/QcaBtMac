@@ -38,7 +38,7 @@ kext: $(OUT_BIN)
 $(BUILD_DIR):
 	@mkdir -p $@
 
-$(BUILD_DIR)/QcaBtUSBDevice.o: src/QcaBtUSBDevice.cpp src/QcaBtUSBDevice.hpp src/QcaBtPayloadProfile.hpp src/QcaBtPayload.hpp | $(BUILD_DIR)
+$(BUILD_DIR)/QcaBtUSBDevice.o: src/QcaBtUSBDevice.cpp src/QcaBtUSBDevice.hpp src/QcaBtWake.hpp src/QcaBtPayloadProfile.hpp src/QcaBtPayload.hpp | $(BUILD_DIR)
 	xcrun clang++ $(CXXFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/kmod_info.o: src/kmod_info.c | $(BUILD_DIR)
